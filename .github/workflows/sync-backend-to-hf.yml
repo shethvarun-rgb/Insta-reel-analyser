@@ -1,0 +1,29 @@
+# Pushes the /backend folder to your Hugging Face Space on every push to main that changes it.
+# Needs: repository secret HF_TOKEN (a Hugging Face "write" token) and repository variable HF_SPACE (e.g. yourname/insta-reel-analyser).
+name: Sync backend to Hugging Face Space
+
+on:
+  push:
+    branches: [main]
+    paths: ["backend/**", ".github/workflows/sync-backend-to-hf.yml"]
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push backend/ to the Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE: ${{ vars.HF_SPACE }}
+        run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$HF_SPACE" ]; then
+            echo "::error::Add the HF_TOKEN secret and the HF_SPACE variable in GitHub → Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+          HF_USER="${HF_SPACE%%/*}"
+          git subtree split --prefix backend -b hf-backend
+          git push --force "https://${HF_USER}:${HF_TOKEN}@huggingface.co/spaces/${HF_SPACE}" hf-backend:main

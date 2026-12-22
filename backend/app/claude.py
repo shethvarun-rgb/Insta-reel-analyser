@@ -16,7 +16,9 @@ Rules – follow exactly:
 - List parameters: return each item separately with its own timestamped evidence.
 - Lyrics are not speech. If the transcript is marked UNRELIABLE, read the burned-in captions / on-screen text in the frames.
 - Hinglish, heavy noise or several speakers mean Low confidence; report hinglish_present honestly.
-- Confidence per parameter: High (clearly shown/said), Medium (some interpretation), Low (weak evidence)."""
+- Confidence per parameter: High (clearly shown/said), Medium (some interpretation), Low (weak evidence).
+
+ALWAYS answer by calling the record_reel_analysis tool exactly once with your full analysis. Do not reply in plain text."""
 
 
 def _tool(param_names):
@@ -75,6 +77,20 @@ def build_content(ai_params, ctx):
     return content
 
 
+def _json_from_text(text):
+    """If the model replied with the JSON in text instead of calling the tool, use it."""
+    if not text:
+        return None
+    a, b = text.find("{"), text.rfind("}")
+    if a < 0 or b <= a:
+        return None
+    try:
+        d = json.loads(text[a:b + 1])
+    except ValueError:
+        return None
+    return d if isinstance(d, dict) and "parameters" in d else None
+
+
 def _mock(ai_params, ctx):
     """TESTING ONLY (MOCK_CLAUDE=1): a fixed answer so the rest of the pipeline can be tested without a key."""
     return ({"parameters": [{"name": p["name"], "value": "", "evidence": "MOCK MODE – Claude not called",
@@ -94,10 +110,28 @@ def analyse(ai_params, ctx):
     client = anthropic.Anthropic(api_key=key, max_retries=3, timeout=300)
     model = config.CLAUDE_MODEL()
     tool = _tool([p["name"] for p in ai_params] or ["(none)"])
+    messages = [{"role": "user", "content": build_content(ai_params, ctx)}]
+    usage_in = usage_out = 0
+    block = None
     try:
-        r = client.messages.create(model=model, max_tokens=8000, system=SYSTEM, tools=[tool],
-                                   tool_choice={"type": "tool", "name": tool["name"]},
-                                   messages=[{"role": "user", "content": build_content(ai_params, ctx)}])
+        # Newer Claude models reject forced tool use (tool_choice "tool"/"any"), so use "auto" and tell
+        # the model in the prompt to call the tool; if it answers in text instead, ask once more.
+        for attempt in range(2):
+            r = client.messages.create(model=model, max_tokens=8000, system=SYSTEM, tools=[tool],
+                                       tool_choice={"type": "auto"}, messages=messages)
+            usage_in += r.usage.input_tokens
+            usage_out += r.usage.output_tokens
+            block = next((b for b in r.content if b.type == "tool_use"), None)
+            if block is not None:
+                break
+            text = "".join(getattr(b, "text", "") for b in r.content).strip()
+            parsed = _json_from_text(text)
+            if parsed is not None:
+                block = parsed
+                break
+            messages = messages + [
+                {"role": "assistant", "content": text or "(no answer)"},
+                {"role": "user", "content": "Please call the record_reel_analysis tool now with your complete analysis."}]
     except anthropic.AuthenticationError:
         raise BatchStop("API key rejected – check ANTHROPIC_API_KEY in the Space secrets.")
     except anthropic.PermissionDeniedError:
@@ -114,10 +148,8 @@ def analyse(ai_params, ctx):
         raise BatchStop("The backend can't reach the Claude API – click Resume to try again.")
     except anthropic.APIStatusError as e:
         raise ReelFail(f"Claude API error ({e.status_code}) – use Retry failed later.")
-    block = next((b for b in r.content if b.type == "tool_use"), None)
     if block is None:
         raise ReelFail("Claude returned no structured answer – use Retry failed.")
-    u = r.usage
-    cost = u.input_tokens / 1e6 * config.PRICE_IN() + u.output_tokens / 1e6 * config.PRICE_OUT()
-    return block.input, dict(model=model, input_tokens=u.input_tokens, output_tokens=u.output_tokens,
-                             cost_usd=round(cost, 4))
+    answer = block if isinstance(block, dict) else block.input
+    cost = usage_in / 1e6 * config.PRICE_IN() + usage_out / 1e6 * config.PRICE_OUT()
+    return answer, dict(model=model, input_tokens=usage_in, output_tokens=usage_out, cost_usd=round(cost, 4))

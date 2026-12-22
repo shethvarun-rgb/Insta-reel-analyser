@@ -38,9 +38,13 @@ def write_cookies(tmp):
 
 
 def _explain(msg, have_cookies):
+    import logging, re as _re
+    # one short, cookie-free line of the real error for the message and the Space logs
+    detail = _re.sub(r"\s+", " ", (msg.strip().splitlines() or [""])[-1]).replace("ERROR: ", "")[:180]
+    logging.getLogger("media").warning("yt-dlp error: %s", detail)
     m = msg.lower()
     if "429" in m or "too many requests" in m or "rate-limit" in m or "rate limit" in m:
-        raise BatchStop("Instagram is limiting downloads – wait ~10 minutes and click Resume.")
+        raise BatchStop("Instagram is limiting downloads – wait ~10 minutes and click Resume. (Detail: " + detail + ")")
     if ("login" in m or "cookies" in m) and have_cookies and "private" not in m:
         raise BatchStop("Instagram cookies expired – paste new cookies in the Space secrets (INSTAGRAM_COOKIES), "
                         "restart the Space, then click Resume.")
@@ -51,7 +55,8 @@ def _explain(msg, have_cookies):
     if "404" in m or "not found" in m or "unavailable" in m or "removed" in m or "deleted" in m:
         raise ReelFail("This reel was deleted or is unavailable.")
     if "unable to connect" in m or "failed to resolve" in m or "network is unreachable" in m or "timed out" in m:
-        raise BatchStop("The backend can't reach Instagram right now – check the Space's network, then click Resume.")
+        raise BatchStop("The backend couldn't connect to Instagram (often a temporary Instagram slowdown) – wait "
+                        "5–10 minutes, then click Resume. (Detail: " + detail + ")")
     raise ReelFail("Download failed: " + msg.strip().splitlines()[-1][:200])
 
 

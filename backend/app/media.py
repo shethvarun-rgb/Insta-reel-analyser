@@ -54,25 +54,42 @@ def _explain(msg, have_cookies):
         raise ReelFail("Instagram asked for a login to open this reel – add INSTAGRAM_COOKIES, or the reel is private/removed.")
     if "404" in m or "not found" in m or "unavailable" in m or "removed" in m or "deleted" in m:
         raise ReelFail("This reel was deleted or is unavailable.")
-    if "unable to connect" in m or "failed to resolve" in m or "network is unreachable" in m or "timed out" in m:
+    if any(w in m for w in NETWORK_WORDS):
         raise BatchStop("The backend couldn't connect to Instagram (often a temporary Instagram slowdown) – wait "
                         "5–10 minutes, then click Resume. (Detail: " + detail + ")")
     raise ReelFail("Download failed: " + msg.strip().splitlines()[-1][:200])
 
 
+NETWORK_WORDS = ("timed out", "timeout", "unable to connect", "connection reset", "connection aborted",
+                 "remote end closed", "temporarily unavailable", "failed to resolve", "network is unreachable")
+
+
 def download(url, tmp):
-    import yt_dlp
+    import time, yt_dlp
     cookies = write_cookies(tmp)
     opts = dict(outtmpl=os.path.join(tmp, "v.%(ext)s"), format="bv*+ba/b", merge_output_format="mp4",
                 getcomments=True, quiet=True, no_warnings=True, noprogress=True, ffmpeg_location=ffmpeg(),
-                extractor_args={"instagram": {"comment_count": ["50"]}})
+                extractor_args={"instagram": {"comment_count": ["50"]}},
+                socket_timeout=int(config.env("INSTAGRAM_TIMEOUT", "60") or 60), retries=3, extractor_retries=3)
     if cookies:
         opts["cookiefile"] = cookies
+    if config.env("INSTAGRAM_PROXY"):
+        opts["proxy"] = config.env("INSTAGRAM_PROXY")
     try:
-        with yt_dlp.YoutubeDL(opts) as y:
-            info = y.extract_info(url, download=True)
-    except yt_dlp.utils.DownloadError as e:
-        _explain(str(e), bool(cookies))
+        # Instagram often slows cloud servers down instead of refusing them: retry slow/dropped
+        # connections a few times (with growing pauses) before pausing the whole batch.
+        for attempt in range(4):
+            try:
+                with yt_dlp.YoutubeDL(opts) as y:
+                    info = y.extract_info(url, download=True)
+                break
+            except yt_dlp.utils.DownloadError as e:
+                if attempt < 3 and any(w in str(e).lower() for w in NETWORK_WORDS):
+                    for f in glob.glob(os.path.join(tmp, "v.*")):
+                        os.remove(f)
+                    time.sleep(30 * (attempt + 1))
+                    continue
+                _explain(str(e), bool(cookies))
     finally:
         if cookies and os.path.exists(cookies):
             os.remove(cookies)
